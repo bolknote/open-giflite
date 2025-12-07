@@ -1,0 +1,17 @@
+# Build artifacts
+build/
+giflite
+
+# Ignore folder (original binary, disassembly, test files)
+.ignore/
+
+# Log files
+GIFLITE.USE
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
