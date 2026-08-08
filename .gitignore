@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 giflite
+test_giflite
 
 # Ignore folder (original binary, disassembly, test files)
 .ignore/
@@ -14,4 +15,3 @@ GIFLITE.USE
 # IDE
 .vscode/
 .idea/
-

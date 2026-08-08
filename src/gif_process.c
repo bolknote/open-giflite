@@ -262,11 +262,114 @@ static bool is_giflite_extension(ExtensionBlock *ext) {
     }
     // Check Comment Extension (0xFE) - our old format for compatibility
     if (ext->Function == COMMENT_EXT_FUNC_CODE) {
-        if (ext->ByteCount >= 7 && strstr((char*)ext->Bytes, "GIFLITE") != NULL) {
+        static const char marker[] = "GIFLITE";
+        if (ext->ByteCount >= (int)(sizeof(marker) - 1)) {
+            for (int i = 0; i <= ext->ByteCount - (int)(sizeof(marker) - 1); i++) {
+                if (memcmp(ext->Bytes + i, marker, sizeof(marker) - 1) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// giflib stores a logical extension as one block with the extension function
+// followed by zero or more CONTINUE_EXT_FUNC_CODE blocks. Write the whole
+// chain under a single extension introducer and terminate it only once.
+static bool write_extension_blocks(
+    FILE *fp,
+    ExtensionBlock *blocks,
+    int block_count,
+    bool ignore_giflite_header
+) {
+    int i = 0;
+
+    while (i < block_count) {
+        ExtensionBlock *first = &blocks[i];
+
+        // A continuation without a preceding extension cannot be represented
+        // as a valid GIF extension stream.
+        if (first->Function == CONTINUE_EXT_FUNC_CODE) {
+            return false;
+        }
+
+        bool skip = ignore_giflite_header && is_giflite_extension(first);
+        if (!skip) {
+            uint8_t intro[2] = {0x21, (uint8_t)first->Function};
+            if (fwrite(intro, 1, sizeof(intro), fp) != sizeof(intro)) {
+                return false;
+            }
+        }
+
+        do {
+            ExtensionBlock *block = &blocks[i];
+            if (block->ByteCount < 0 || (block->ByteCount > 0 && !block->Bytes)) {
+                return false;
+            }
+
+            if (!skip) {
+                size_t remaining = (size_t)block->ByteCount;
+                const uint8_t *data = block->Bytes;
+
+                while (remaining > 0) {
+                    size_t chunk = remaining > 255 ? 255 : remaining;
+                    uint8_t block_size = (uint8_t)chunk;
+                    if (fwrite(&block_size, 1, 1, fp) != 1 ||
+                        fwrite(data, 1, chunk, fp) != chunk) {
+                        return false;
+                    }
+                    data += chunk;
+                    remaining -= chunk;
+                }
+            }
+
+            i++;
+        } while (i < block_count && blocks[i].Function == CONTINUE_EXT_FUNC_CODE);
+
+        if (!skip) {
+            uint8_t terminator = 0;
+            if (fwrite(&terminator, 1, 1, fp) != 1) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool extension_blocks_require_gif89(ExtensionBlock *blocks, int block_count) {
+    for (int i = 0; i < block_count; i++) {
+        int function = blocks[i].Function;
+        if (function == GRAPHICS_EXT_FUNC_CODE ||
+            function == COMMENT_EXT_FUNC_CODE ||
+            function == APPLICATION_EXT_FUNC_CODE ||
+            function == PLAINTEXT_EXT_FUNC_CODE) {
             return true;
         }
     }
     return false;
+}
+
+// GIF encoders are allowed to use a minimum LZW code size larger than the
+// palette depth. This is common in optimized animations where a transparent
+// index lies just beyond the physical color table. DGifSlurp does not retain
+// the original minimum code size, so derive a safe value from the raster too.
+static int required_lzw_code_size(const SavedImage *frame, int palette_bits) {
+    size_t pixel_count = (size_t)frame->ImageDesc.Width * frame->ImageDesc.Height;
+    uint8_t max_index = 0;
+
+    for (size_t i = 0; i < pixel_count; i++) {
+        if (frame->RasterBits[i] > max_index) {
+            max_index = frame->RasterBits[i];
+        }
+    }
+
+    int code_size = palette_bits < 2 ? 2 : palette_bits;
+    while (code_size < 8 && max_index >= (1u << code_size)) {
+        code_size++;
+    }
+    return code_size;
 }
 
 // Check if GIF has GIFLITE header (in global or per-image extensions)
@@ -344,15 +447,12 @@ static GifliteError write_gif_with_custom_lzw(
     // Check for existing GIF89 extensions
     for (int i = 0; i < in_gif->ImageCount && !need_gif89; i++) {
         SavedImage *frame = &in_gif->SavedImages[i];
-        for (int j = 0; j < frame->ExtensionBlockCount; j++) {
-            // Graphics Control, Application, or Plain Text extensions require GIF89
-            if (frame->ExtensionBlocks[j].Function == GRAPHICS_EXT_FUNC_CODE ||
-                frame->ExtensionBlocks[j].Function == APPLICATION_EXT_FUNC_CODE ||
-                frame->ExtensionBlocks[j].Function == PLAINTEXT_EXT_FUNC_CODE) {
-                need_gif89 = true;
-                break;
-            }
-        }
+        need_gif89 = extension_blocks_require_gif89(
+            frame->ExtensionBlocks, frame->ExtensionBlockCount);
+    }
+    if (!need_gif89) {
+        need_gif89 = extension_blocks_require_gif89(
+            in_gif->ExtensionBlocks, in_gif->ExtensionBlockCount);
     }
     
     if (need_gif89 && strcmp(version, "GIF87a") == 0) {
@@ -406,31 +506,13 @@ static GifliteError write_gif_with_custom_lzw(
     for (int img_idx = 0; img_idx < in_gif->ImageCount; img_idx++) {
         SavedImage *frame = &in_gif->SavedImages[img_idx];
         
-        // Write extension blocks (e.g., Graphics Control Extension)
-        for (int ext_idx = 0; ext_idx < frame->ExtensionBlockCount; ext_idx++) {
-            ExtensionBlock *ext = &frame->ExtensionBlocks[ext_idx];
-            
-            // Skip GIFLITE extensions if ignoring header
-            if (opts->ignore_header && is_giflite_extension(ext)) {
-                continue;
-            }
-            
-            uint8_t ext_intro[2] = {0x21, (uint8_t)ext->Function};
-            fwrite(ext_intro, 1, 2, fp);
-            
-            // Write sub-blocks
-            size_t remaining = ext->ByteCount;
-            const uint8_t *data = ext->Bytes;
-            while (remaining > 0) {
-                size_t chunk = remaining > 255 ? 255 : remaining;
-                uint8_t block_size = (uint8_t)chunk;
-                fwrite(&block_size, 1, 1, fp);
-                fwrite(data, 1, chunk, fp);
-                data += chunk;
-                remaining -= chunk;
-            }
-            uint8_t terminator = 0;
-            fwrite(&terminator, 1, 1, fp);
+        // Write extension chains preceding this frame (GCE, application data,
+        // comments, etc.).
+        if (!write_extension_blocks(fp, frame->ExtensionBlocks,
+                                    frame->ExtensionBlockCount,
+                                    opts->ignore_header)) {
+            fclose(fp);
+            return GIFLITE_ERR_FILE_WRITE;
         }
         
         // Add GIFLITE Application Extension AFTER other extensions (like original)
@@ -510,8 +592,9 @@ static GifliteError write_gif_with_custom_lzw(
             color_bits = 8;
         }
         
-        // LZW Minimum Code Size
-        uint8_t min_code_size = (uint8_t)(color_bits < 2 ? 2 : color_bits);
+        // LZW Minimum Code Size. Palette depth alone is insufficient for some
+        // optimized animations; include the largest actual raster index.
+        uint8_t min_code_size = (uint8_t)required_lzw_code_size(frame, color_bits);
         fwrite(&min_code_size, 1, 1, fp);
         
         // Compress pixel data with our LZW
@@ -632,6 +715,15 @@ static GifliteError write_gif_with_custom_lzw(
         
         lzw_result_free(&compressed);
     }
+
+    // DGifSlurp stores extensions after the final image on GifFileType rather
+    // than on SavedImage. Preserve those as well.
+    if (!write_extension_blocks(fp, in_gif->ExtensionBlocks,
+                                in_gif->ExtensionBlockCount,
+                                opts->ignore_header)) {
+        fclose(fp);
+        return GIFLITE_ERR_FILE_WRITE;
+    }
     
     // GIF Trailer
     uint8_t trailer = 0x3B;
@@ -693,4 +785,3 @@ GifliteError gif_compress(
     DGifCloseFile(in_gif, &error);
     return result;
 }
-

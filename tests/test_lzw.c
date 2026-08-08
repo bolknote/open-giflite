@@ -14,9 +14,12 @@ extern int tests_failed;
     printf("  Running %s... ", #name); \
     fflush(stdout); \
     tests_run++; \
+    int failures_before = tests_failed; \
     test_##name(); \
-    tests_passed++; \
-    printf("PASSED\n"); \
+    if (tests_failed == failures_before) { \
+        tests_passed++; \
+        printf("PASSED\n"); \
+    } \
 } while(0)
 
 #define ASSERT(condition) do { \
@@ -25,7 +28,6 @@ extern int tests_failed;
         printf("    Assertion failed: %s\n", #condition); \
         printf("    at %s:%d\n", __FILE__, __LINE__); \
         tests_failed++; \
-        tests_passed--; \
         return; \
     } \
 } while(0)
@@ -36,7 +38,6 @@ extern int tests_failed;
         printf("    Expected %s == %s\n", #a, #b); \
         printf("    at %s:%d\n", __FILE__, __LINE__); \
         tests_failed++; \
-        tests_passed--; \
         return; \
     } \
 } while(0)
@@ -232,4 +233,3 @@ void run_lzw_tests(void) {
     RUN_TEST(lzw_stats);
     RUN_TEST(lzw_large_data);
 }
-

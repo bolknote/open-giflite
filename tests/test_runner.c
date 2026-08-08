@@ -12,9 +12,12 @@ int tests_failed = 0;
     printf("  Running %s... ", #name); \
     fflush(stdout); \
     tests_run++; \
+    int failures_before = tests_failed; \
     test_##name(); \
-    tests_passed++; \
-    printf("PASSED\n"); \
+    if (tests_failed == failures_before) { \
+        tests_passed++; \
+        printf("PASSED\n"); \
+    } \
 } while(0)
 
 #define ASSERT(condition) do { \
@@ -23,7 +26,6 @@ int tests_failed = 0;
         printf("    Assertion failed: %s\n", #condition); \
         printf("    at %s:%d\n", __FILE__, __LINE__); \
         tests_failed++; \
-        tests_passed--; \
         return; \
     } \
 } while(0)
@@ -34,7 +36,6 @@ int tests_failed = 0;
         printf("    Expected %s == %s\n", #a, #b); \
         printf("    at %s:%d\n", __FILE__, __LINE__); \
         tests_failed++; \
-        tests_passed--; \
         return; \
     } \
 } while(0)
@@ -45,7 +46,6 @@ int tests_failed = 0;
         printf("    Expected \"%s\" == \"%s\"\n", (a), (b)); \
         printf("    at %s:%d\n", __FILE__, __LINE__); \
         tests_failed++; \
-        tests_passed--; \
         return; \
     } \
 } while(0)
@@ -73,4 +73,3 @@ int main(void) {
     
     return tests_failed > 0 ? 1 : 0;
 }
-
