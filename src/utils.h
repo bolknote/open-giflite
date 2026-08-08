@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 
 // Error codes
 typedef enum {
@@ -20,6 +21,21 @@ typedef enum {
 
 // Get error message string
 const char* giflite_error_string(GifliteError err);
+
+// Checked file output. Data is written to a temporary file in the target
+// directory and becomes visible only after flush, fsync, close, and rename all
+// succeed. atomic_file_abort() is safe to call after any failed operation.
+typedef struct {
+    FILE *stream;
+    char *temp_path;
+    char *target_path;
+} AtomicFile;
+
+GifliteError atomic_file_open(AtomicFile *file, const char *target_path);
+GifliteError atomic_file_commit(AtomicFile *file);
+void atomic_file_abort(AtomicFile *file);
+bool write_all(FILE *stream, const void *data, size_t size);
+bool copy_stream(FILE *source, FILE *destination);
 
 // Dynamic buffer for building output
 typedef struct {
@@ -60,4 +76,3 @@ void bitreader_free(BitReader *br);
 int bitreader_read_bits(BitReader *br, int num_bits);  // Returns -1 on error
 
 #endif // GIFLITE_UTILS_H
-

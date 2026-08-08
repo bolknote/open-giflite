@@ -5,12 +5,10 @@
 #include <strings.h>
 #include <ctype.h>
 #include <glob.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
-#include <utime.h>
-#include <time.h>
-#include <libgen.h>
 #include <unistd.h>
-#include <dirent.h>
 #include <termios.h>
 #include "gif_process.h"
 #include "lzw.h"
@@ -19,16 +17,16 @@
 // Read single character without waiting for Enter (like DOS getch)
 static int getch_nowait(void) {
     struct termios old_term, new_term;
-    int ch;
-    
-    tcgetattr(STDIN_FILENO, &old_term);
+    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &old_term) != 0) {
+        return getchar();
+    }
+
     new_term = old_term;
-    new_term.c_lflag &= ~(ICANON | ECHO);  // Disable canonical mode and echo
-    tcsetattr(STDIN_FILENO, TCSANOW, &new_term);
-    
-    ch = getchar();
-    
-    tcsetattr(STDIN_FILENO, TCSANOW, &old_term);  // Restore terminal
+    new_term.c_lflag &= ~((tcflag_t)ICANON | (tcflag_t)ECHO);
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &new_term) != 0) return getchar();
+
+    int ch = getchar();
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &old_term);
     return ch;
 }
 
@@ -43,7 +41,6 @@ static int getch_nowait(void) {
 
 // Maximum files to process
 #define MAX_FILES 4096
-#define MAX_LINE_LENGTH 1024
 
 typedef struct {
     char **files;
@@ -61,7 +58,7 @@ typedef struct {
     bool overwrite;         // -o = overwrite output if it exists
     bool statistics;        // -s = statistics on usage log
     bool update_time;       // -u = update file time/date to current time/date
-    int method;             // -m[0,1,2,3] = use method (default is 1)
+    int method;             // -m[0,1,2,3,4] = use method (default is 1)
     const char *exclude_file;  // -@ExcludeListFile
     bool text_mode;         // -t = text mode only, no graphic display (ignored, always text mode)
     int quality;            // -Q[0-100] for lossy mode (method 4)
@@ -95,6 +92,7 @@ static void print_usage(void) {
     printf("       1 = maximum compression (most color merging)\n");
     printf("       2 = medium compression\n");
     printf("       3 = minimum compression (best quality)\n");
+    printf("  Extended: -m4 = experimental lossy LZW; -Q[0-100] = quality (default 100)\n");
     printf("  -@ExcludeListFile = exclude files specified in ExcludeListFile\n");
 }
 
@@ -117,9 +115,11 @@ static void filelist_free(FileList *list) {
 }
 
 static bool filelist_add(FileList *list, const char *file) {
+    if (!list || !file || list->count >= MAX_FILES) return false;
     if (list->count >= list->capacity) {
         int new_cap = list->capacity == 0 ? 64 : list->capacity * 2;
-        char **new_files = realloc(list->files, new_cap * sizeof(char*));
+        if (new_cap > MAX_FILES) new_cap = MAX_FILES;
+        char **new_files = realloc(list->files, (size_t)new_cap * sizeof(char *));
         if (!new_files) return false;
         list->files = new_files;
         list->capacity = new_cap;
@@ -130,7 +130,7 @@ static bool filelist_add(FileList *list, const char *file) {
     return true;
 }
 
-static bool filelist_contains(FileList *list, const char *filename) {
+static bool filelist_contains(const FileList *list, const char *filename) {
     // Extract just the filename part for comparison
     const char *base = strrchr(filename, '/');
     base = base ? base + 1 : filename;
@@ -153,11 +153,12 @@ static char* add_gif_extension(const char *filename) {
     size_t len = strlen(filename);
     
     // Check if already has .gif extension
-    if (len > 4 && strcasecmp(filename + len - 4, ".gif") == 0) {
+    if (len >= 4 && strcasecmp(filename + len - 4, ".gif") == 0) {
         return strdup(filename);
     }
     
     // Add .gif extension
+    if (len > SIZE_MAX - 5) return NULL;
     char *result = malloc(len + 5);
     if (result) {
         strcpy(result, filename);
@@ -168,14 +169,16 @@ static char* add_gif_extension(const char *filename) {
 
 static char* change_extension(const char *filename, const char *new_ext) {
     size_t len = strlen(filename);
-    char *result = malloc(len + strlen(new_ext) + 2);
+    size_t extension_length = strlen(new_ext);
+    if (len > SIZE_MAX - extension_length - 2) return NULL;
+    char *result = malloc(len + extension_length + 2);
     if (!result) return NULL;
     
     strcpy(result, filename);
     
     // Find last dot
     char *dot = strrchr(result, '.');
-    char *slash = strrchr(result, '/');
+    const char *slash = strrchr(result, '/');
     
     // Make sure dot is in the filename part, not in directory
     if (dot && (!slash || dot > slash)) {
@@ -189,8 +192,7 @@ static char* change_extension(const char *filename, const char *new_ext) {
 static bool file_exists(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) return false;
-    // Only consider regular files as "existing" for overwrite prompt
-    // Device files like /dev/null should not trigger overwrite warning
+    // Only regular files are valid input/output file candidates.
     return S_ISREG(st.st_mode);
 }
 
@@ -208,6 +210,7 @@ static char* join_path(const char *dir, const char *file) {
     
     size_t dir_len = strlen(dir);
     size_t base_len = strlen(base);
+    if (dir_len > SIZE_MAX - base_len - 2) return NULL;
     char *result = malloc(dir_len + base_len + 2);
     if (!result) return NULL;
     
@@ -217,6 +220,16 @@ static char* join_path(const char *dir, const char *file) {
     }
     strcat(result, base);
     return result;
+}
+
+static bool paths_refer_to_same_file(const char *left, const char *right) {
+    if (strcmp(left, right) == 0) return true;
+
+    struct stat left_stat;
+    struct stat right_stat;
+    return stat(left, &left_stat) == 0 && stat(right, &right_stat) == 0 &&
+           left_stat.st_dev == right_stat.st_dev &&
+           left_stat.st_ino == right_stat.st_ino;
 }
 
 // ============================================================================
@@ -230,14 +243,17 @@ static bool read_list_file(const char *list_file, FileList *files) {
         return false;
     }
     
-    char line[MAX_LINE_LENGTH];
-    while (fgets(line, sizeof(line), f)) {
+    char *line = NULL;
+    size_t line_capacity = 0;
+    while (getline(&line, &line_capacity, f) >= 0) {
         // Trim whitespace
         char *start = line;
-        while (*start && isspace(*start)) start++;
-        
-        char *end = start + strlen(start) - 1;
-        while (end > start && isspace(*end)) *end-- = '\0';
+        while (*start && isspace((unsigned char)*start)) start++;
+
+        size_t length = strlen(start);
+        while (length > 0 && isspace((unsigned char)start[length - 1])) {
+            start[--length] = '\0';
+        }
         
         if (*start == '\0' || *start == ';' || *start == '#') {
             continue;  // Empty line or comment
@@ -247,27 +263,44 @@ static bool read_list_file(const char *list_file, FileList *files) {
         char *token = strtok(start, " \t");
         while (token) {
             char *with_ext = add_gif_extension(token);
-            if (with_ext) {
-                // Handle wildcards
-                if (strchr(with_ext, '*') || strchr(with_ext, '?')) {
-                    glob_t glob_result;
-                    if (glob(with_ext, GLOB_NOCHECK, NULL, &glob_result) == 0) {
-                        for (size_t i = 0; i < glob_result.gl_pathc; i++) {
-                            filelist_add(files, glob_result.gl_pathv[i]);
-                        }
-                        globfree(&glob_result);
-                    }
-                } else {
-                    filelist_add(files, with_ext);
-                }
-                free(with_ext);
+            if (!with_ext) {
+                free(line);
+                fclose(f);
+                return false;
             }
+            // Handle wildcards
+            if (strchr(with_ext, '*') || strchr(with_ext, '?')) {
+                glob_t glob_result;
+                if (glob(with_ext, GLOB_NOCHECK, NULL, &glob_result) == 0) {
+                    for (size_t i = 0; i < glob_result.gl_pathc; i++) {
+                        if (!filelist_add(files, glob_result.gl_pathv[i])) {
+                            globfree(&glob_result);
+                            free(with_ext);
+                            free(line);
+                            fclose(f);
+                            return false;
+                        }
+                    }
+                    globfree(&glob_result);
+                }
+            } else {
+                if (!filelist_add(files, with_ext)) {
+                    free(with_ext);
+                    free(line);
+                    fclose(f);
+                    return false;
+                }
+            }
+            free(with_ext);
             token = strtok(NULL, " \t");
         }
     }
-    
-    fclose(f);
-    return true;
+
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    free(line);
+    if (!ok) fprintf(stderr, "Error: Cannot read list file: %s\n", list_file);
+    return ok;
 }
 
 static bool read_exclude_file(const char *exclude_file, FileList *excludes) {
@@ -277,25 +310,36 @@ static bool read_exclude_file(const char *exclude_file, FileList *excludes) {
         return false;
     }
     
-    char line[MAX_LINE_LENGTH];
-    while (fgets(line, sizeof(line), f)) {
-        // Trim whitespace and get first word (filename only, no directory)
+    char *line = NULL;
+    size_t line_capacity = 0;
+    while (getline(&line, &line_capacity, f) >= 0) {
+        // Trim whitespace. Generated GIFLITE.USE lines are accepted directly,
+        // including filenames that contain spaces.
         char *start = line;
-        while (*start && isspace(*start)) start++;
-        
-        // Get first word only (GIFLITE.USE format has stats after filename)
-        char *end = start;
-        while (*end && !isspace(*end)) end++;
-        *end = '\0';
-        
-        if (*start == '\0') continue;
+        while (*start && isspace((unsigned char)*start)) start++;
+
+        char *stats_marker = strstr(start, "  Original Size:");
+        if (stats_marker) *stats_marker = '\0';
+        size_t length = strlen(start);
+        while (length > 0 && isspace((unsigned char)start[length - 1])) {
+            start[--length] = '\0';
+        }
+
+        if (*start == '\0' || *start == ';' || *start == '#') continue;
         
         // Add without extension check - compare base names only
-        filelist_add(excludes, start);
+        if (!filelist_add(excludes, start)) {
+            free(line);
+            fclose(f);
+            return false;
+        }
     }
     
-    fclose(f);
-    return true;
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    free(line);
+    if (!ok) fprintf(stderr, "Error: Cannot read exclude file: %s\n", exclude_file);
+    return ok;
 }
 
 // ============================================================================
@@ -307,6 +351,7 @@ static char* get_use_file_path(void) {
     const char *giflite_env = getenv("GIFLITE");
     if (giflite_env && *giflite_env) {
         size_t len = strlen(giflite_env);
+        if (len > SIZE_MAX - 20) return NULL;
         char *path = malloc(len + 20);
         if (path) {
             strcpy(path, giflite_env);
@@ -335,14 +380,17 @@ static bool write_to_use_file(const char *filename, size_t original, size_t comp
     
     // Original GIFLITE.USE format:
     // 1.GIF         Original Size:  47K  Compressed Size:  23K  Reduced By: 51.0%
-    size_t orig_k = (original + 512) / 1024;
-    size_t comp_k = (compressed + 512) / 1024;
-    double ratio = 100.0 * (1.0 - (double)compressed / (double)original);
-    fprintf(f, "%-12s  Original Size: %3zuK  Compressed Size: %3zuK  Reduced By: %4.1f%%\n",
-            base, orig_k, comp_k, ratio);
-    
-    fclose(f);
-    return true;
+    size_t orig_k = original / 1024 + (original % 1024 >= 512);
+    size_t comp_k = compressed / 1024 + (compressed % 1024 >= 512);
+    double ratio = original > 0
+        ? 100.0 * (1.0 - (double)compressed / (double)original)
+        : 0.0;
+    bool ok = fprintf(
+        f,
+        "%-12s  Original Size: %3zuK  Compressed Size: %3zuK  Reduced By: %4.1f%%\n",
+        base, orig_k, comp_k, ratio) >= 0;
+    if (fclose(f) != 0) ok = false;
+    return ok;
 }
 
 static bool read_statistics(UsageStats *stats) {
@@ -361,261 +409,124 @@ static bool read_statistics(UsageStats *stats) {
     stats->total_original = 0;
     stats->total_compressed = 0;
     
-    char line[MAX_LINE_LENGTH];
-    while (fgets(line, sizeof(line), f)) {
+    char *line = NULL;
+    size_t line_capacity = 0;
+    while (getline(&line, &line_capacity, f) >= 0) {
         // Parse: "1.GIF         Original Size:  47K  Compressed Size:  23K  Reduced By: 51.0%"
-        int orig_k = 0, comp_k = 0;
-        if (sscanf(line, "%*s Original Size: %dK Compressed Size: %dK", &orig_k, &comp_k) >= 2) {
+        size_t orig_k = 0, comp_k = 0;
+        const char *statistics = strstr(line, "Original Size:");
+        if (statistics &&
+            sscanf(statistics, "Original Size: %zuK Compressed Size: %zuK",
+                   &orig_k, &comp_k) == 2) {
+            if (stats->files_count == INT_MAX ||
+                orig_k > SIZE_MAX - stats->total_original ||
+                comp_k > SIZE_MAX - stats->total_compressed) {
+                free(line);
+                fclose(f);
+                return false;
+            }
             stats->files_count++;
             stats->total_original += orig_k;      // Already in KB
             stats->total_compressed += comp_k;
         }
     }
     
-    fclose(f);
-    return true;
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    free(line);
+    return ok;
 }
 
-static void print_statistics(void) {
+static bool print_statistics(void) {
     UsageStats stats;
     if (!read_statistics(&stats)) {
-        return;
+        return false;
     }
     
     if (stats.files_count == 0) {
         printf("No files recorded in GIFLITE.USE\n");
-        return;
+        return true;
     }
     
     // Original format: Total: 20 Files  Original: 551K  Compressed: 433K  Reduced By:118K (21.4%)
-    size_t saved_k = stats.total_original - stats.total_compressed;
-    double ratio = 100.0 * (double)saved_k / (double)stats.total_original;
-    
-    printf("Total: %d Files  Original: %zuK  Compressed: %zuK  Reduced By:%zuK (%.1f%%)\n",
-           stats.files_count, stats.total_original, stats.total_compressed, saved_k, ratio);
+    bool reduced = stats.total_original >= stats.total_compressed;
+    size_t difference_k = reduced
+        ? stats.total_original - stats.total_compressed
+        : stats.total_compressed - stats.total_original;
+    double ratio = stats.total_original > 0
+        ? 100.0 * (1.0 -
+                   (double)stats.total_compressed / (double)stats.total_original)
+        : 0.0;
+
+    printf("Total: %d Files  Original: %zuK  Compressed: %zuK  Reduced By:%s%zuK (%.1f%%)\n",
+           stats.files_count, stats.total_original, stats.total_compressed,
+           reduced ? "" : "-", difference_k, ratio);
+    return true;
 }
 
 // ============================================================================
 // Backup File Creation
 // ============================================================================
 
-static bool create_backup(const char *filepath) {
+static bool restore_file_times(const char *path, const struct stat *source_stat) {
+    struct timespec times[2];
+#if defined(__APPLE__)
+    times[0] = source_stat->st_atimespec;
+    times[1] = source_stat->st_mtimespec;
+#else
+    times[0] = source_stat->st_atim;
+    times[1] = source_stat->st_mtim;
+#endif
+    return utimensat(AT_FDCWD, path, times, 0) == 0;
+}
+
+static GifliteError create_backup(const char *filepath) {
     char *bak_path = change_extension(filepath, ".BAK");
-    if (!bak_path) return false;
-    
-    // Remove existing backup
-    if (file_exists(bak_path)) {
-        remove(bak_path);
-    }
-    
-    // Copy original to backup
+    if (!bak_path) return GIFLITE_ERR_MEMORY;
+
     FILE *src = fopen(filepath, "rb");
     if (!src) {
         free(bak_path);
-        return false;
+        return GIFLITE_ERR_FILE_OPEN;
     }
-    
-    FILE *dst = fopen(bak_path, "wb");
-    if (!dst) {
+
+    AtomicFile backup = {0};
+    GifliteError result = atomic_file_open(&backup, bak_path);
+    if (result != GIFLITE_OK) {
         fclose(src);
         free(bak_path);
-        return false;
+        return result;
     }
-    
-    char buffer[8192];
-    size_t bytes;
-    while ((bytes = fread(buffer, 1, sizeof(buffer), src)) > 0) {
-        fwrite(buffer, 1, bytes, dst);
+
+    struct stat source_stat;
+    if (stat(filepath, &source_stat) != 0 ||
+        fchmod(fileno(backup.stream), source_stat.st_mode & 0777) != 0) {
+        result = GIFLITE_ERR_FILE_WRITE;
+    } else if (!copy_stream(src, backup.stream)) {
+        result = ferror(src) ? GIFLITE_ERR_FILE_READ : GIFLITE_ERR_FILE_WRITE;
     }
-    
-    fclose(src);
-    fclose(dst);
+    if (fclose(src) != 0 && result == GIFLITE_OK) {
+        result = GIFLITE_ERR_FILE_READ;
+    }
+
+    if (result == GIFLITE_OK) {
+        result = atomic_file_commit(&backup);
+        if (result == GIFLITE_OK && !restore_file_times(bak_path, &source_stat)) {
+            result = GIFLITE_ERR_FILE_WRITE;
+        }
+    } else {
+        atomic_file_abort(&backup);
+    }
     free(bak_path);
-    return true;
+    return result;
 }
 
 // ============================================================================
 // Update File Time
 // ============================================================================
 
-static void update_file_time(const char *filepath) {
-    // Set to current time
-    utime(filepath, NULL);
-}
-
-// ============================================================================
-// Filter GIFLITE Header (-f option)
-// ============================================================================
-
-static GifliteError filter_giflite_header(const char *input, const char *output) {
-    // Read GIF, remove GIFLITE comment block, write back
-    // For now, just copy and remove the GIFLITE header comment
-    
-    FILE *src = fopen(input, "rb");
-    if (!src) return GIFLITE_ERR_FILE_OPEN;
-    
-    // Get file size
-    fseek(src, 0, SEEK_END);
-    long size = ftell(src);
-    fseek(src, 0, SEEK_SET);
-    
-    unsigned char *data = malloc(size);
-    if (!data) {
-        fclose(src);
-        return GIFLITE_ERR_MEMORY;
-    }
-    
-    fread(data, 1, size, src);
-    fclose(src);
-    
-    FILE *dst = fopen(output, "wb");
-    if (!dst) {
-        free(data);
-        return GIFLITE_ERR_FILE_WRITE;
-    }
-    
-    // Write header (6 bytes: GIF87a or GIF89a)
-    // If filtering, change GIF89a back to GIF87a if only GIFLITE extension present
-    bool has_other_extensions = false;
-    bool has_giflite_comment = false;
-    
-    // Check for GIFLITE comment and other extensions
-    size_t pos = 6;  // Skip header
-    
-    // Skip Logical Screen Descriptor (7 bytes) + Global Color Table
-    if (pos + 7 > (size_t)size) goto write_all;
-    
-    unsigned char flags = data[pos + 4];
-    bool has_gct = flags & 0x80;
-    int gct_size = has_gct ? (3 * (1 << ((flags & 0x07) + 1))) : 0;
-    pos += 7 + gct_size;
-    
-    // Scan through blocks
-    while (pos < (size_t)size) {
-        if (data[pos] == 0x21) {  // Extension block
-            if (pos + 2 >= (size_t)size) break;
-            unsigned char ext_type = data[pos + 1];
-            
-            if (ext_type == 0xFE) {  // Comment extension
-                // Check if it's GIFLITE
-                size_t comment_start = pos + 2;
-                if (comment_start + 8 < (size_t)size && data[comment_start] >= 7) {
-                    if (memcmp(&data[comment_start + 1], "GIFLITE", 7) == 0) {
-                        has_giflite_comment = true;
-                    } else {
-                        has_other_extensions = true;
-                    }
-                } else {
-                    has_other_extensions = true;
-                }
-            } else if (ext_type == 0xF9 || ext_type == 0xFF || ext_type == 0x01) {
-                has_other_extensions = true;
-            }
-            
-            // Skip extension
-            pos += 2;
-            while (pos < (size_t)size && data[pos] != 0) {
-                pos += data[pos] + 1;
-            }
-            pos++;  // Skip terminator
-        } else if (data[pos] == 0x2C) {  // Image descriptor
-            // Skip image
-            pos += 10;
-            if (pos >= (size_t)size) break;
-            
-            flags = data[pos - 1];
-            bool has_lct = flags & 0x80;
-            int lct_size = has_lct ? (3 * (1 << ((flags & 0x07) + 1))) : 0;
-            pos += lct_size + 1;  // Skip LCT and LZW min code size
-            
-            while (pos < (size_t)size && data[pos] != 0) {
-                pos += data[pos] + 1;
-            }
-            pos++;
-        } else if (data[pos] == 0x3B) {  // Trailer
-            break;
-        } else {
-            pos++;
-        }
-    }
-    
-write_all:
-    // If has GIFLITE comment but no other extensions, change to GIF87a
-    if (has_giflite_comment && !has_other_extensions) {
-        fwrite("GIF87a", 1, 6, dst);
-    } else {
-        fwrite(data, 1, 6, dst);
-    }
-    
-    // Write rest, skipping GIFLITE comment blocks
-    pos = 6;
-    
-    // Write Logical Screen Descriptor + Global Color Table
-    flags = data[pos + 4];
-    has_gct = flags & 0x80;
-    gct_size = has_gct ? (3 * (1 << ((flags & 0x07) + 1))) : 0;
-    fwrite(&data[pos], 1, 7 + gct_size, dst);
-    pos += 7 + gct_size;
-    
-    // Process blocks
-    while (pos < (size_t)size) {
-        if (data[pos] == 0x21 && pos + 2 < (size_t)size && data[pos + 1] == 0xFE) {
-            // Comment extension - check if GIFLITE
-            size_t block_start = pos;
-            size_t comment_data = pos + 2;
-            
-            bool is_giflite = false;
-            if (comment_data + 8 < (size_t)size && data[comment_data] >= 7) {
-                if (memcmp(&data[comment_data + 1], "GIFLITE", 7) == 0) {
-                    is_giflite = true;
-                }
-            }
-            
-            // Skip to end of comment
-            pos += 2;
-            while (pos < (size_t)size && data[pos] != 0) {
-                pos += data[pos] + 1;
-            }
-            pos++;  // Skip terminator
-            
-            if (!is_giflite) {
-                fwrite(&data[block_start], 1, pos - block_start, dst);
-            }
-        } else if (data[pos] == 0x21) {  // Other extension
-            size_t block_start = pos;
-            pos += 2;
-            while (pos < (size_t)size && data[pos] != 0) {
-                pos += data[pos] + 1;
-            }
-            pos++;
-            fwrite(&data[block_start], 1, pos - block_start, dst);
-        } else if (data[pos] == 0x2C) {  // Image descriptor
-            size_t block_start = pos;
-            pos += 10;
-            if (pos >= (size_t)size) break;
-            
-            flags = data[pos - 1];
-            bool has_lct = flags & 0x80;
-            int lct_size = has_lct ? (3 * (1 << ((flags & 0x07) + 1))) : 0;
-            pos += lct_size + 1;
-            
-            while (pos < (size_t)size && data[pos] != 0) {
-                pos += data[pos] + 1;
-            }
-            pos++;
-            fwrite(&data[block_start], 1, pos - block_start, dst);
-        } else if (data[pos] == 0x3B) {  // Trailer
-            fwrite(&data[pos], 1, 1, dst);
-            break;
-        } else {
-            fwrite(&data[pos], 1, 1, dst);
-            pos++;
-        }
-    }
-    
-    fclose(dst);
-    free(data);
-    return GIFLITE_OK;
+static bool update_file_time(const char *filepath) {
+    return utimensat(AT_FDCWD, filepath, NULL, 0) == 0;
 }
 
 // ============================================================================
@@ -679,9 +590,13 @@ static bool parse_options(int argc, char *argv[], Options *opts, FileList *input
                     case 'Q':
                         arg++;
                         {
+                            if (*arg < '0' || *arg > '9') {
+                                fprintf(stderr, "Error: -Q requires a quality from 0 to 100\n");
+                                return false;
+                            }
                             int q = 0;
                             while (*arg >= '0' && *arg <= '9') {
-                                q = q * 10 + (*arg - '0');
+                                if (q <= 100) q = q * 10 + (*arg - '0');
                                 arg++;
                             }
                             arg--;  // Back up one since loop will advance
@@ -710,16 +625,19 @@ static bool parse_options(int argc, char *argv[], Options *opts, FileList *input
             if (strchr(argv[i], '*') || strchr(argv[i], '?')) {
                 // Wildcard - expand to input files
                 char *with_ext = add_gif_extension(argv[i]);
-                if (with_ext) {
-                    glob_t glob_result;
-                    if (glob(with_ext, 0, NULL, &glob_result) == 0) {
-                        for (size_t j = 0; j < glob_result.gl_pathc; j++) {
-                            filelist_add(input_files, glob_result.gl_pathv[j]);
+                if (!with_ext) return false;
+                glob_t glob_result;
+                if (glob(with_ext, 0, NULL, &glob_result) == 0) {
+                    for (size_t j = 0; j < glob_result.gl_pathc; j++) {
+                        if (!filelist_add(input_files, glob_result.gl_pathv[j])) {
+                            globfree(&glob_result);
+                            free(with_ext);
+                            return false;
                         }
-                        globfree(&glob_result);
                     }
-                    free(with_ext);
+                    globfree(&glob_result);
                 }
+                free(with_ext);
             } else if (is_directory(argv[i])) {
                 // Directory = output directory
                 opts->output_path = argv[i];
@@ -727,8 +645,13 @@ static bool parse_options(int argc, char *argv[], Options *opts, FileList *input
                 // First non-wildcard positional = input file
                 char *with_ext = add_gif_extension(argv[i]);
                 if (with_ext) {
-                    filelist_add(input_files, with_ext);
+                    if (!filelist_add(input_files, with_ext)) {
+                        free(with_ext);
+                        return false;
+                    }
                     free(with_ext);
+                } else {
+                    return false;
                 }
             } else if (opts->output_path == NULL) {
                 // Second positional = output file (don't add .gif extension)
@@ -737,8 +660,13 @@ static bool parse_options(int argc, char *argv[], Options *opts, FileList *input
                 // Additional input files
                 char *with_ext = add_gif_extension(argv[i]);
                 if (with_ext) {
-                    filelist_add(input_files, with_ext);
+                    if (!filelist_add(input_files, with_ext)) {
+                        free(with_ext);
+                        return false;
+                    }
                     free(with_ext);
+                } else {
+                    return false;
                 }
             }
         }
@@ -751,8 +679,8 @@ static bool parse_options(int argc, char *argv[], Options *opts, FileList *input
 // Process Single File
 // ============================================================================
 
-static int process_file(const char *input_path, const char *output_path, 
-                        Options *opts, FileList *excludes, bool *had_errors) {
+static int process_file(const char *input_path, const char *output_path,
+                        const Options *opts, const FileList *excludes) {
     // Check if excluded
     if (excludes->count > 0 && filelist_contains(excludes, input_path)) {
         return 0;  // Skip silently
@@ -761,13 +689,12 @@ static int process_file(const char *input_path, const char *output_path,
     // Check input file exists
     if (!file_exists(input_path)) {
         fprintf(stderr, "Error: Cannot open file: %s\n", input_path);
-        *had_errors = true;
         return EXIT_RECOVERABLE_ERROR;
     }
     
     // Determine actual output path
     char *actual_output = NULL;
-    bool same_file = false;
+    bool same_file = output_path == NULL;
     
     if (output_path) {
         if (is_directory(output_path)) {
@@ -776,15 +703,21 @@ static int process_file(const char *input_path, const char *output_path,
             actual_output = strdup(output_path);
         }
     } else {
-        // Same file
         actual_output = strdup(input_path);
-        same_file = true;
     }
     
     if (!actual_output) {
         fprintf(stderr, "Error: Out of memory\n");
-        *had_errors = true;
         return EXIT_FATAL_ERROR;
+    }
+
+    if (!same_file) same_file = paths_refer_to_same_file(input_path, actual_output);
+
+    struct stat original_stat;
+    if (stat(input_path, &original_stat) != 0) {
+        fprintf(stderr, "Error: Cannot stat file: %s\n", input_path);
+        free(actual_output);
+        return EXIT_RECOVERABLE_ERROR;
     }
     
     // Check if output exists and -o not specified
@@ -796,6 +729,11 @@ static int process_file(const char *input_path, const char *output_path,
         // Wait for y/Y/n/N only, ignore other keys
         while (1) {
             c = getch_nowait();
+            if (c == EOF) {
+                c = 'n';
+                printf("n\n");
+                break;
+            }
             if (c == 'y' || c == 'Y' || c == 'n' || c == 'N') {
                 printf("%c\n", c);  // Echo the character and newline
                 break;
@@ -811,18 +749,12 @@ static int process_file(const char *input_path, const char *output_path,
     
     // Create backup unless -b flag is set (no backup)
     if (!opts->no_backup && same_file) {
-        create_backup(input_path);
-    }
-    
-    // For same file, use temp output
-    char *temp_output = NULL;
-    const char *write_path = actual_output;
-    
-    if (same_file) {
-        temp_output = malloc(strlen(input_path) + 10);
-        if (temp_output) {
-            sprintf(temp_output, "%s.tmp", input_path);
-            write_path = temp_output;
+        GifliteError backup_error = create_backup(input_path);
+        if (backup_error != GIFLITE_OK) {
+            fprintf(stderr, "Error: Cannot create backup for %s: %s\n",
+                    input_path, giflite_error_string(backup_error));
+            free(actual_output);
+            return EXIT_RECOVERABLE_ERROR;
         }
     }
     
@@ -830,12 +762,15 @@ static int process_file(const char *input_path, const char *output_path,
     GifliteError err;
     
     if (opts->filter_header) {
-        // Filter mode: just remove GIFLITE header
-        err = filter_giflite_header(input_path, write_path);
+        err = gif_filter_header(input_path, actual_output);
         if (err == GIFLITE_OK) {
             struct stat st;
-            if (stat(input_path, &st) == 0) stats.original_size = st.st_size;
-            if (stat(write_path, &st) == 0) stats.compressed_size = st.st_size;
+            stats.original_size = (size_t)original_stat.st_size;
+            if (stat(actual_output, &st) == 0 && st.st_size >= 0) {
+                stats.compressed_size = (size_t)st.st_size;
+            } else {
+                err = GIFLITE_ERR_FILE_WRITE;
+            }
         }
     } else {
         // Compress mode
@@ -845,56 +780,45 @@ static int process_file(const char *input_path, const char *output_path,
         compress_opts.quality = opts->quality;
         compress_opts.add_header = !opts->no_header;
         compress_opts.ignore_header = opts->ignore_header;
-        compress_opts.reset_interval = 0;
-        
-        err = gif_compress(input_path, write_path, &compress_opts, &stats);
+
+        err = gif_compress(input_path, actual_output, &compress_opts, &stats);
     }
     
     if (err == GIFLITE_SKIPPED) {
         printf("%s is already compressed\n", input_path);
-        if (temp_output) {
-            remove(temp_output);
-            free(temp_output);
-        }
         free(actual_output);
         return EXIT_SUCCESS;  // Not an error
     }
     
     if (err != GIFLITE_OK) {
-        fprintf(stderr, "Error in compressing: %s\n", input_path);
+        fprintf(stderr, "Error processing: %s\n", input_path);
         fprintf(stderr, "%s\n", giflite_error_string(err));
-        if (temp_output) {
-            remove(temp_output);
-            free(temp_output);
-        }
         free(actual_output);
-        *had_errors = true;
         return EXIT_RECOVERABLE_ERROR;
     }
     
-    // Replace original with temp if same file
-    if (same_file && temp_output) {
-        remove(input_path);
-        rename(temp_output, input_path);
-        free(temp_output);
+    bool time_error = false;
+    if (same_file && !opts->update_time) {
+        if (!restore_file_times(actual_output, &original_stat)) time_error = true;
+    } else if (opts->update_time && !update_file_time(actual_output)) {
+        time_error = true;
     }
-    
-    // Update file time if requested
-    if (opts->update_time) {
-        update_file_time(same_file ? input_path : actual_output);
+    if (time_error) {
+        fprintf(stderr, "Warning: Cannot update timestamp: %s\n", actual_output);
     }
     
     // Print results (use final output path for display)
-    const char *display_output = same_file ? input_path : actual_output;
-    print_file_stats(input_path, display_output, &stats);
+    print_file_stats(input_path, actual_output, &stats);
     
     // Write to log file
     if (!opts->no_log) {
-        write_to_use_file(input_path, stats.original_size, stats.compressed_size);
+        if (!write_to_use_file(input_path, stats.original_size, stats.compressed_size)) {
+            fprintf(stderr, "Warning: Cannot update GIFLITE.USE\n");
+        }
     }
     
     free(actual_output);
-    return 0;
+    return time_error ? EXIT_RECOVERABLE_ERROR : EXIT_SUCCESS_CODE;
 }
 
 // ============================================================================
@@ -921,14 +845,18 @@ int main(int argc, char *argv[]) {
     
     // Statistics mode
     if (opts.statistics && input_files.count == 0) {
-        print_statistics();
+        bool statistics_ok = print_statistics();
         filelist_free(&input_files);
-        return EXIT_SUCCESS_CODE;
+        return statistics_ok ? EXIT_SUCCESS_CODE : EXIT_FATAL_ERROR;
     }
     
     // Load exclude list
     if (opts.exclude_file) {
-        read_exclude_file(opts.exclude_file, &excludes);
+        if (!read_exclude_file(opts.exclude_file, &excludes)) {
+            filelist_free(&input_files);
+            filelist_free(&excludes);
+            return EXIT_FATAL_ERROR;
+        }
     }
     
     // Check for input files
@@ -938,8 +866,15 @@ int main(int argc, char *argv[]) {
         filelist_free(&excludes);
         return EXIT_FATAL_ERROR;
     }
+
+    if (input_files.count > 1 && opts.output_path &&
+        !is_directory(opts.output_path)) {
+        fprintf(stderr, "Error: Multiple input files require an output directory\n");
+        filelist_free(&input_files);
+        filelist_free(&excludes);
+        return EXIT_FATAL_ERROR;
+    }
     
-    bool had_errors = false;
     int result = EXIT_SUCCESS_CODE;
     
     // Process files
@@ -953,14 +888,16 @@ int main(int argc, char *argv[]) {
             output = opts.output_path;
         }
         
-        int file_result = process_file(input_files.files[i], output, &opts, &excludes, &had_errors);
-        if (file_result > result) {
-            result = file_result;
+        int file_result = process_file(input_files.files[i], output, &opts, &excludes);
+        if (file_result == EXIT_FATAL_ERROR) {
+            result = EXIT_FATAL_ERROR;
+            break;
         }
+        if (file_result == EXIT_RECOVERABLE_ERROR) result = EXIT_RECOVERABLE_ERROR;
     }
     
     filelist_free(&input_files);
     filelist_free(&excludes);
     
-    return had_errors ? EXIT_RECOVERABLE_ERROR : EXIT_SUCCESS_CODE;
+    return result;
 }

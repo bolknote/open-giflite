@@ -1,9 +1,6 @@
 #include "lzw.h"
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <float.h>
-#include <math.h>
 
 // ============================================================================
 // Lossy LZW Support (inspired by gifsicle --lossy)
@@ -27,7 +24,7 @@ typedef struct {
 static ColorDistanceMatrix* create_distance_matrix(const LzwLossyOptions *lossy) {
     ColorDistanceMatrix *cdm = malloc(sizeof(ColorDistanceMatrix));
     if (!cdm) return NULL;
-    
+
     cdm->distances = malloc(256 * 256 * sizeof(uint32_t));
     if (!cdm->distances) {
         free(cdm);
@@ -153,8 +150,10 @@ typedef struct {
 #define ROOT_PREFIX 0xFFFF  // Sentinel for root symbols
 
 LzwOptions lzw_default_options(int color_bits) {
+    if (color_bits < 2) color_bits = 2;
+    if (color_bits > 8) color_bits = 8;
     LzwOptions opts = {
-        .min_code_size = color_bits < 2 ? 2 : color_bits,
+        .min_code_size = color_bits,
         .method = LZW_METHOD_1,
         .lossy = NULL,
         .similarity = NULL,
@@ -193,11 +192,12 @@ static void init_dictionary(DictEntry *dict, int *hash_table, int clear_code) {
 }
 
 // Find code in hash table
-static int find_code(DictEntry *dict, int *hash_table, int prefix, uint8_t suffix) {
+static int find_code(const DictEntry *dict, const int *hash_table,
+                     int prefix, uint8_t suffix) {
     uint32_t hash = HASH(prefix, suffix);
     
     for (int j = 0; j < HASH_SIZE; j++) {
-        int idx = (hash + j) % HASH_SIZE;
+        int idx = (int)((hash + (uint32_t)j) % HASH_SIZE);
         int code = hash_table[idx];
         if (code == -1) return -1;
         if (dict[code].prefix == prefix && dict[code].suffix == suffix) {
@@ -207,29 +207,20 @@ static int find_code(DictEntry *dict, int *hash_table, int prefix, uint8_t suffi
     return -1;
 }
 
-// Debug counters
-static int g_total_lookups = 0;
-static int g_exact_hits = 0;
-static int g_fallback_attempts = 0;
-static int g_fallback_hits = 0;
-
 // Find code with similarity fallback (GIFLITE algorithm)
 // If [prefix, suffix] not found, try [prefix, similar[i]] for each similar color
 // Returns found code and sets *out_suffix to the actual suffix used
 static int find_code_with_similarity(
-    DictEntry *dict, 
-    int *hash_table, 
+    const DictEntry *dict,
+    const int *hash_table,
     int prefix, 
     uint8_t suffix,
     const LzwSimilarityTable *sim,
     uint8_t *out_suffix
 ) {
-    g_total_lookups++;
-    
     // First try exact match
     int code = find_code(dict, hash_table, prefix, suffix);
     if (code >= 0) {
-        g_exact_hits++;
         *out_suffix = suffix;
         return code;
     }
@@ -239,39 +230,21 @@ static int find_code_with_similarity(
         return -1;
     }
     
-    g_fallback_attempts++;
-    
-    // GIFLITE algorithm: use ONLY the pre-built table with max 8 similar colors
-    // Colors are sorted by distance (closest first)
-    if (sim->table) {
-        const uint8_t *entry = &sim->table[suffix * 257];
-        int count = entry[0];  // Max 8
-        
-        // Try each similar color in order (sorted by distance - closest first)
-        for (int i = 0; i < count; i++) {
-            uint8_t similar_idx = entry[1 + i];
-            code = find_code(dict, hash_table, prefix, similar_idx);
-            if (code >= 0) {
-                g_fallback_hits++;
-                *out_suffix = similar_idx;
-                return code;
-            }
+    // GIFLITE algorithm: use only the pre-built table with at most 8 colors.
+    const uint8_t *entry = &sim->table[suffix * 257];
+    int count = entry[0] > 8 ? 8 : entry[0];
+
+    for (int i = 0; i < count; i++) {
+        uint8_t similar_idx = entry[1 + i];
+        if (similar_idx >= sim->num_colors) continue;
+        code = find_code(dict, hash_table, prefix, similar_idx);
+        if (code >= 0) {
+            *out_suffix = similar_idx;
+            return code;
         }
     }
     
     return -1;
-}
-
-void lzw_print_debug(void) {
-    fprintf(stderr, "DEBUG: total=%d exact=%d (%.1f%%) fallback_try=%d fallback_hit=%d (%.1f%%)\n",
-            g_total_lookups, g_exact_hits, 
-            g_total_lookups ? 100.0 * g_exact_hits / g_total_lookups : 0,
-            g_fallback_attempts, g_fallback_hits,
-            g_fallback_attempts ? 100.0 * g_fallback_hits / g_fallback_attempts : 0);
-    g_total_lookups = 0;
-    g_exact_hits = 0;
-    g_fallback_attempts = 0;
-    g_fallback_hits = 0;
 }
 
 // Add code to hash table
@@ -292,11 +265,18 @@ static void add_to_hash(int *hash_table, int prefix, uint8_t suffix, int code) {
 // So we track decoder's effective next_code for code_size decisions
 // When similarity table is provided, substitutes similar colors for better compression
 static LzwResult lzw_compress_internal(const uint8_t *data, size_t size, 
-                                        const LzwOptions *opts, LzwStats *stats,
-                                        const size_t *clear_points, int num_clear_points) {
+                                        const LzwOptions *opts, LzwStats *stats) {
     LzwResult result = {0};
-    
-    if (!data || size == 0) {
+    const LzwSimilarityTable *similarity =
+        opts && opts->method >= LZW_METHOD_1 && opts->method <= LZW_METHOD_3
+        ? opts->similarity
+        : NULL;
+
+    if (!data || size == 0 || !opts ||
+        opts->min_code_size < 2 || opts->min_code_size > 8 ||
+        opts->reset_interval < 0 ||
+        (similarity && similarity->table &&
+         (similarity->num_colors < 1 || similarity->num_colors > 256))) {
         result.error = GIFLITE_ERR_LZW_ENCODE;
         return result;
     }
@@ -304,6 +284,13 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
     int min_code_size = opts->min_code_size;
     int clear_code = 1 << min_code_size;
     int end_code = clear_code + 1;
+
+    for (size_t i = 0; i < size; i++) {
+        if (data[i] >= clear_code) {
+            result.error = GIFLITE_ERR_LZW_ENCODE;
+            return result;
+        }
+    }
     
     DictEntry *dict = calloc(LZW_MAX_CODES, sizeof(DictEntry));
     int *hash_table = malloc(HASH_SIZE * sizeof(int));
@@ -335,29 +322,21 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
     int block_countdown = 0;
     
     // Write initial clear code
-    bitwriter_write_bits(bw, (uint32_t)clear_code, code_size);
+    if (!bitwriter_write_bits(bw, (uint32_t)clear_code, code_size)) {
+        result.error = GIFLITE_ERR_MEMORY;
+        goto cleanup;
+    }
     
     int clear_count = 1;
-    int clear_point_idx = 0;
-    
     int current_code = data[0];
     
     for (size_t i = 1; i < size; i++) {
         uint8_t next_byte = data[i];
         
-        // Check for forced clear points (method 3)
-        bool force_clear = false;
-        if (clear_points && clear_point_idx < num_clear_points) {
-            if (i == clear_points[clear_point_idx]) {
-                force_clear = true;
-                clear_point_idx++;
-            }
-        }
-        
         // Use similarity fallback if available (GIFLITE algorithm)
         uint8_t actual_suffix = next_byte;
         int found_code = find_code_with_similarity(dict, hash_table, current_code, next_byte,
-                                                    opts->similarity, &actual_suffix);
+                                                    similarity, &actual_suffix);
         
         if (found_code >= 0) {
             current_code = found_code;
@@ -366,7 +345,10 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
             if (block_countdown > 0 && current_code < clear_code) {
                 block_countdown--;
                 if (block_countdown == 0) {
-                    bitwriter_write_bits(bw, (uint32_t)clear_code, code_size);
+                    if (!bitwriter_write_bits(bw, (uint32_t)clear_code, code_size)) {
+                        result.error = GIFLITE_ERR_MEMORY;
+                        goto cleanup;
+                    }
                     clear_count++;
                     next_code = end_code + 1;
                     code_size = min_code_size + 1;
@@ -375,18 +357,11 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
                 }
             }
             
-            // Handle forced clear (method 3)
-            if (force_clear) {
-                bitwriter_write_bits(bw, (uint32_t)clear_code, code_size);
-                clear_count++;
-                next_code = end_code + 1;
-                code_size = min_code_size + 1;
-                max_code = (1 << code_size);
-                init_dictionary(dict, hash_table, clear_code);
-            }
-            
             // Output current code
-            bitwriter_write_bits(bw, (uint32_t)current_code, code_size);
+            if (!bitwriter_write_bits(bw, (uint32_t)current_code, code_size)) {
+                result.error = GIFLITE_ERR_MEMORY;
+                goto cleanup;
+            }
             
             // Code size growth logic:
             // if (mask < next_code) { code_size++; if (code_size < 13) mask = (1<<code_size)-1; }
@@ -409,7 +384,10 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
                 // code_size == 13, revert to 12
                 code_size--;
                 if (reset_interval == 0) {
-                    bitwriter_write_bits(bw, (uint32_t)clear_code, code_size);
+                    if (!bitwriter_write_bits(bw, (uint32_t)clear_code, code_size)) {
+                        result.error = GIFLITE_ERR_MEMORY;
+                        goto cleanup;
+                    }
                     clear_count++;
                     next_code = end_code + 1;
                     code_size = min_code_size + 1;
@@ -425,14 +403,14 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
     }
     
     // Output final code
-    bitwriter_write_bits(bw, (uint32_t)current_code, code_size);
+    if (!bitwriter_write_bits(bw, (uint32_t)current_code, code_size) ||
+        !bitwriter_write_bits(bw, (uint32_t)end_code, code_size) ||
+        !bitwriter_flush(bw)) {
+        result.error = GIFLITE_ERR_MEMORY;
+        goto cleanup;
+    }
     
-    // Output end code
-    bitwriter_write_bits(bw, (uint32_t)end_code, code_size);
-    
-    bitwriter_flush(bw);
-    
-    Buffer *buf = bitwriter_get_buffer(bw);
+    const Buffer *buf = bitwriter_get_buffer(bw);
     result.data = malloc(buf->size);
     if (result.data) {
         memcpy(result.data, buf->data, buf->size);
@@ -442,68 +420,19 @@ static LzwResult lzw_compress_internal(const uint8_t *data, size_t size,
         result.error = GIFLITE_ERR_MEMORY;
     }
     
-    if (stats) {
+    if (stats && result.error == GIFLITE_OK) {
         stats->input_size = size;
         stats->output_size = result.size;
         stats->clear_code_count = clear_count;
         stats->compression_ratio = (double)size / (double)result.size;
     }
     
-    // Debug output (disabled)
-    // if (opts->similarity && opts->similarity->table) {
-    //     lzw_print_debug();
-    // }
-    
+cleanup:
     bitwriter_free(bw);
     free(hash_table);
     free(dict);
     
     return result;
-}
-
-// Method 3: Multi-pass optimization
-static LzwResult lzw_compress_method3(const uint8_t *data, size_t size, 
-                                       const LzwOptions *opts, LzwStats *stats) {
-    LzwOptions base_opts = *opts;
-    base_opts.method = LZW_METHOD_1;
-    
-    LzwStats best_stats = {0};
-    LzwResult best_result = lzw_compress_internal(data, size, &base_opts, &best_stats, NULL, 0);
-    
-    if (best_result.error != GIFLITE_OK) {
-        return best_result;
-    }
-    
-    if (size < 100000) {
-        base_opts.method = LZW_METHOD_0;
-        LzwStats test_stats = {0};
-        LzwResult test_result = lzw_compress_internal(data, size, &base_opts, &test_stats, NULL, 0);
-        
-        if (test_result.error == GIFLITE_OK && test_result.size < best_result.size) {
-            lzw_result_free(&best_result);
-            best_result = test_result;
-            best_stats = test_stats;
-        } else {
-            lzw_result_free(&test_result);
-        }
-        
-        base_opts.method = LZW_METHOD_2;
-        test_result = lzw_compress_internal(data, size, &base_opts, &test_stats, NULL, 0);
-        
-        if (test_result.error == GIFLITE_OK && test_result.size < best_result.size) {
-            lzw_result_free(&best_result);
-            best_result = test_result;
-            best_stats = test_stats;
-        } else {
-            lzw_result_free(&test_result);
-        }
-    }
-    
-    if (stats) {
-        *stats = best_stats;
-    }
-    
-    return best_result;
 }
 
 // ============================================================================
@@ -522,8 +451,8 @@ typedef struct {
 // Find best matching code in lossy mode
 // Returns the best code found, or -1 if no acceptable match
 static int find_code_lossy(
-    LossyDictEntry *dict,
-    int *hash_table,
+    const LossyDictEntry *dict,
+    const int *hash_table,
     const ColorDistanceMatrix *cdm,
     const LzwLossyOptions *lossy,
     int prefix,
@@ -539,7 +468,7 @@ static int find_code_lossy(
     // Try exact match first
     uint32_t hash = HASH(prefix, expected_suffix);
     for (int j = 0; j < HASH_SIZE; j++) {
-        int idx = (hash + j) % HASH_SIZE;
+        int idx = (int)((hash + (uint32_t)j) % HASH_SIZE);
         int code = hash_table[idx];
         if (code == -1) break;
         if (dict[code].prefix == prefix && dict[code].suffix == expected_suffix) {
@@ -565,8 +494,8 @@ static int find_code_lossy(
             
             // Prefer longer matches (subtract bonus)
             if (dict[code].length > 1) {
-                score = score > (uint32_t)dict[code].length * 10 ? 
-                        score - dict[code].length * 10 : 0;
+                uint32_t length_bonus = (uint32_t)dict[code].length * 10u;
+                score = score > length_bonus ? score - length_bonus : 0;
             }
             
             if (score < best_score) {
@@ -596,9 +525,36 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
                                      const LzwOptions *opts, LzwStats *stats) {
     LzwResult result = {0};
     
-    if (!data || size == 0 || !opts->lossy) {
+    if (!data || size == 0 || !opts || !opts->lossy ||
+        opts->min_code_size < 2 || opts->min_code_size > 8 ||
+        opts->reset_interval < 0 ||
+        opts->lossy->quality < 0 || opts->lossy->quality > 100 ||
+        !opts->lossy->palette || opts->lossy->palette_size < 1 ||
+        opts->lossy->palette_size > 256 ||
+        opts->lossy->transparent_index < -1 ||
+        opts->lossy->transparent_index > 255) {
         result.error = GIFLITE_ERR_LZW_ENCODE;
         return result;
+    }
+
+    int clear_code = 1 << opts->min_code_size;
+    for (size_t i = 0; i < size; i++) {
+        if (data[i] >= clear_code ||
+            (data[i] >= opts->lossy->palette_size &&
+             data[i] != opts->lossy->transparent_index)) {
+            result.error = GIFLITE_ERR_LZW_ENCODE;
+            return result;
+        }
+    }
+
+    // At quality 100 no substitution is permitted. Use the proven fast path
+    // instead of paying the experimental lossy encoder's O(dictionary) search
+    // cost for a stream that must be byte-for-byte lossless after decoding.
+    if (opts->lossy->quality == 100) {
+        LzwOptions lossless_options = *opts;
+        lossless_options.method = LZW_METHOD_0;
+        lossless_options.lossy = NULL;
+        return lzw_compress_internal(data, size, &lossless_options, stats);
     }
     
     // Create color distance matrix
@@ -609,7 +565,6 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
     }
     
     int min_code_size = opts->min_code_size;
-    int clear_code = 1 << min_code_size;
     int end_code = clear_code + 1;
     
     LossyDictEntry *dict = calloc(LZW_MAX_CODES, sizeof(LossyDictEntry));
@@ -650,7 +605,10 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
     bool first_code_after_clear = true;
     
     // Write initial clear code
-    bitwriter_write_bits(bw, (uint32_t)clear_code, code_size);
+    if (!bitwriter_write_bits(bw, (uint32_t)clear_code, code_size)) {
+        result.error = GIFLITE_ERR_MEMORY;
+        goto cleanup;
+    }
     int clear_count = 1;
     
     int current_code = data[0];
@@ -673,12 +631,18 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
             current_total_error = new_total_error;
         } else {
             // Output current code
-            bitwriter_write_bits(bw, (uint32_t)current_code, code_size);
+            if (!bitwriter_write_bits(bw, (uint32_t)current_code, code_size)) {
+                result.error = GIFLITE_ERR_MEMORY;
+                goto cleanup;
+            }
             
             bool do_clear = next_code >= LZW_MAX_CODES;
             
             if (do_clear) {
-                bitwriter_write_bits(bw, (uint32_t)clear_code, code_size);
+                if (!bitwriter_write_bits(bw, (uint32_t)clear_code, code_size)) {
+                    result.error = GIFLITE_ERR_MEMORY;
+                    goto cleanup;
+                }
                 clear_count++;
                 
                 next_code = end_code + 1;
@@ -699,7 +663,6 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
                 }
                 memset(hash_table, -1, HASH_SIZE * sizeof(int));
                 first_code_after_clear = true;
-                current_error = (ErrorState){0, 0, 0};
                 current_total_error = 0;
             } else if (next_code < LZW_MAX_CODES) {
                 // Add new dictionary entry
@@ -733,11 +696,14 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
     }
     
     // Output final code
-    bitwriter_write_bits(bw, (uint32_t)current_code, code_size);
-    bitwriter_write_bits(bw, (uint32_t)end_code, code_size);
-    bitwriter_flush(bw);
+    if (!bitwriter_write_bits(bw, (uint32_t)current_code, code_size) ||
+        !bitwriter_write_bits(bw, (uint32_t)end_code, code_size) ||
+        !bitwriter_flush(bw)) {
+        result.error = GIFLITE_ERR_MEMORY;
+        goto cleanup;
+    }
     
-    Buffer *buf = bitwriter_get_buffer(bw);
+    const Buffer *buf = bitwriter_get_buffer(bw);
     result.data = malloc(buf->size);
     if (result.data) {
         memcpy(result.data, buf->data, buf->size);
@@ -747,13 +713,14 @@ static LzwResult lzw_compress_lossy(const uint8_t *data, size_t size,
         result.error = GIFLITE_ERR_MEMORY;
     }
     
-    if (stats) {
+    if (stats && result.error == GIFLITE_OK) {
         stats->input_size = size;
         stats->output_size = result.size;
         stats->clear_code_count = clear_count;
         stats->compression_ratio = (double)size / (double)result.size;
     }
     
+cleanup:
     bitwriter_free(bw);
     free(hash_table);
     free(dict);
@@ -768,19 +735,21 @@ LzwResult lzw_compress(const uint8_t *data, size_t size, const LzwOptions *opts)
 
 LzwResult lzw_compress_with_stats(const uint8_t *data, size_t size, 
                                    const LzwOptions *opts, LzwStats *stats) {
+    if (stats) memset(stats, 0, sizeof(*stats));
+    LzwResult invalid = {.error = GIFLITE_ERR_LZW_ENCODE};
+    if (!opts || opts->method < LZW_METHOD_0 || opts->method > LZW_METHOD_4) {
+        return invalid;
+    }
     if (opts->method == LZW_METHOD_4) {
         return lzw_compress_lossy(data, size, opts, stats);
     }
-    if (opts->method == LZW_METHOD_3) {
-        return lzw_compress_method3(data, size, opts, stats);
-    }
-    return lzw_compress_internal(data, size, opts, stats, NULL, 0);
+    return lzw_compress_internal(data, size, opts, stats);
 }
 
 LzwResult lzw_decompress(const uint8_t *data, size_t size, int min_code_size) {
     LzwResult result = {0};
     
-    if (!data || size == 0) {
+    if (!data || size == 0 || min_code_size < 2 || min_code_size > 8) {
         result.error = GIFLITE_ERR_LZW_DECODE;
         return result;
     }
@@ -794,7 +763,7 @@ LzwResult lzw_decompress(const uint8_t *data, size_t size, int min_code_size) {
         return result;
     }
     
-    Buffer *output = buffer_create(size * 4);
+    Buffer *output = buffer_create(size < 1024 ? 1024 : size);
     if (!output) {
         free(dict);
         result.error = GIFLITE_ERR_MEMORY;
@@ -830,42 +799,81 @@ LzwResult lzw_decompress(const uint8_t *data, size_t size, int min_code_size) {
     }
     
     int prev_code = -1;
-    bool done = false;
-    
-    while (!done) {
+    bool saw_initial_clear = false;
+    while (true) {
         int code = bitreader_read_bits(br, code_size);
-        if (code < 0) break;
+        if (code < 0) {
+            result.error = GIFLITE_ERR_LZW_DECODE;
+            goto cleanup;
+        }
         
         if (code == clear_code) {
+            saw_initial_clear = true;
             next_code = end_code + 1;
             code_size = min_code_size + 1;
             max_code = (1 << code_size);
             prev_code = -1;
             continue;
         }
+
+        if (!saw_initial_clear) {
+            result.error = GIFLITE_ERR_LZW_DECODE;
+            goto cleanup;
+        }
         
         if (code == end_code) {
-            done = true;
             break;
+        }
+
+        if (prev_code < 0 && code >= clear_code) {
+            result.error = GIFLITE_ERR_LZW_DECODE;
+            goto cleanup;
         }
         
         uint8_t first_byte;
         
         if (code < next_code) {
+            if (code < 0 || dict[code].length <= 0 ||
+                dict[code].length > LZW_MAX_CODES) {
+                result.error = GIFLITE_ERR_LZW_DECODE;
+                goto cleanup;
+            }
             int len = dict_get_string(dict, code, temp, LZW_MAX_CODES);
+            if (len != dict[code].length) {
+                result.error = GIFLITE_ERR_LZW_DECODE;
+                goto cleanup;
+            }
             first_byte = temp[len - 1];
             
             for (int i = len - 1; i >= 0; i--) {
-                buffer_append_byte(output, temp[i]);
+                if (!buffer_append_byte(output, temp[i])) {
+                    result.error = GIFLITE_ERR_MEMORY;
+                    goto cleanup;
+                }
             }
         } else if (code == next_code) {
+            if (prev_code < 0 || dict[prev_code].length <= 0 ||
+                dict[prev_code].length > LZW_MAX_CODES) {
+                result.error = GIFLITE_ERR_LZW_DECODE;
+                goto cleanup;
+            }
             int len = dict_get_string(dict, prev_code, temp, LZW_MAX_CODES);
+            if (len != dict[prev_code].length) {
+                result.error = GIFLITE_ERR_LZW_DECODE;
+                goto cleanup;
+            }
             first_byte = temp[len - 1];
             
             for (int i = len - 1; i >= 0; i--) {
-                buffer_append_byte(output, temp[i]);
+                if (!buffer_append_byte(output, temp[i])) {
+                    result.error = GIFLITE_ERR_MEMORY;
+                    goto cleanup;
+                }
             }
-            buffer_append_byte(output, first_byte);
+            if (!buffer_append_byte(output, first_byte)) {
+                result.error = GIFLITE_ERR_MEMORY;
+                goto cleanup;
+            }
         } else {
             result.error = GIFLITE_ERR_LZW_DECODE;
             goto cleanup;
@@ -888,7 +896,7 @@ LzwResult lzw_decompress(const uint8_t *data, size_t size, int min_code_size) {
         }
     }
     
-    result.data = malloc(output->size);
+    result.data = malloc(output->size > 0 ? output->size : 1);
     if (result.data) {
         memcpy(result.data, output->data, output->size);
         result.size = output->size;
@@ -907,9 +915,8 @@ cleanup:
 }
 
 void lzw_result_free(LzwResult *result) {
-    if (result && result->data) {
-        free(result->data);
-        result->data = NULL;
-        result->size = 0;
-    }
+    if (!result) return;
+    free(result->data);
+    result->data = NULL;
+    result->size = 0;
 }

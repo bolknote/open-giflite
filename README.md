@@ -1,26 +1,33 @@
 # GIFLITE - GIF Compressor
 
-A modern C17 reimplementation of the original GIFLITE 2.10 (1992-1995, White River Software).
+A modern C17 clean-room reimplementation of GIFLITE 2.10 (1992-1995, White River Software).
 
 ## Features
 
-- Byte-for-byte identical output with original GIFLITE 2.10
-- Palette optimization for better GIF compression
-- Full GIF87a/GIF89a support (animations, transparency, interlacing, extensions)
-- CLI compatible with original GIFLITE options
+- GIFLITE-compatible color optimization and Application Extension format
+- Lossless LZW repacking with `-m0`
+- Full GIF87a/GIF89a handling: animation, transparency, interlacing, loop data, and extensions
+- Atomic output replacement and checked I/O, including in-place operation and backups
+- Original GIFLITE command-line options, plus an explicitly documented experimental lossy mode
 
 ## Building
 
 ### Requirements
 
-- C17 compatible compiler (clang, gcc)
+- C17-compatible compiler (Clang, GCC, or compatible `cc`)
 - giflib (`brew install giflib` on macOS)
+- POSIX environment (macOS, Linux, BSD)
+- Optional corpus tests: gifsicle and ImageMagick (fallback for recoverable malformed LZW streams)
 
 ### Build
 
 ```bash
 make          # Build giflite
-make test     # Run tests
+make test     # Run unit and CLI integration tests
+make strict   # Treat the extended Clang/GCC warning set as errors
+make sanitize # Run the tests under ASan and UBSan
+make analyze  # Run cppcheck
+make test-corpus # Check every frame in the local .ignore/test corpus
 make clean    # Clean build artifacts
 ```
 
@@ -47,6 +54,10 @@ Options are:
        2 = medium compression
        3 = minimum compression (best quality)
   -@ExcludeListFile = exclude files specified in ExcludeListFile
+
+Extensions to the original CLI:
+  -m4 = experimental lossy LZW mode
+  -Q[0-100] = method 4 quality (default is 100)
 ```
 
 ### Examples
@@ -74,7 +85,7 @@ Options are:
 ./giflite -b image.gif
 
 # Compress all GIF files in directory
-./giflite -b C:\GIF\*
+./giflite -b 'images/*.gif'
 
 # Compress files listed in a list file
 ./giflite @giflite.lst
@@ -91,7 +102,7 @@ Options are:
 
 ## Compression Methods
 
-The compression algorithm was recreated by analyzing GIF files compressed by original GIFLITE and testing various parameters against reference outputs.
+The compression algorithm was recreated by analyzing GIF files compressed by original GIFLITE and testing parameters against reference outputs. The implementation targets behavioral and format compatibility; byte-identical output is not promised for every encoder input.
 
 ### How It Works
 
@@ -163,9 +174,13 @@ If not set, `GIFLITE.USE` is created in the current directory.
 
 ## Technical Notes
 
+### File Safety
+
+GIF output, `-f` filtering, and `.BAK` creation use a temporary file in the destination directory. The temporary stream is checked through write, flush, `fsync`, and close before an atomic rename. A failed operation leaves an existing destination untouched and removes its temporary file. In-place processing aborts if its backup cannot be completed.
+
 ### LZW Implementation
 
-The LZW implementation precisely matches original GIFLITE behavior:
+The LZW implementation follows the behavior recovered from GIFLITE:
 - Custom hash function for dictionary lookups
 - Root symbols pre-loaded into hash table
 - Specific code size growth timing
@@ -175,8 +190,10 @@ The LZW implementation precisely matches original GIFLITE behavior:
 
 When the GIFLITE header is added:
 - GIF version is upgraded from GIF87a to GIF89a
-- An Application Extension block is inserted with "GIFLITE" marker and original file size
+- An Application Extension records the `GIFLITE` marker, original GIF version, GIFLITE version, and 32-bit original file size
 - This helps identify already-compressed files
+
+`-f` removes both the original Application Extension and the legacy comment marker accepted by earlier builds. The filter validates every GIF block before committing output and restores GIF87a when the stored original version and remaining extensions permit it.
 
 The compressed images can be read by standard GIF decoders. As noted in the original documentation:
 > "Images compressed by GIFLITE fully conform to the GIF87a and GIF89a specification and pass the GIF validation check from CompuServe."
@@ -186,8 +203,14 @@ The compressed images can be read by standard GIF decoders. As noted in the orig
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | Unrecoverable error (invalid command line, file not found, disk full, etc.) |
-| 2 | Recoverable error (some files had errors or were already compressed) |
+| 1 | Unrecoverable error, such as an invalid command line or exhausted process memory |
+| 2 | One or more files could not be read, written, backed up, or validated |
+
+## Verification
+
+`make test` runs unit coverage for LZW, malformed streams, animated GIF metadata, header filtering, transactional failures, and a separate CLI suite for overwrite prompts, in-place backups, timestamp preservation, and failed I/O paths. CI builds with both GCC and Clang and also runs cppcheck, AddressSanitizer, and UndefinedBehaviorSanitizer.
+
+If the untracked reference corpus is present at `.ignore/test`, `make test-corpus` recompresses every GIF with method 0 and independently decodes/normalizes all frames with gifsicle before comparing pixels, timing, disposal, geometry, loop data, and GIF structure. Every readable input is also compressed with the default method and independently checked for decodability and unchanged animation metadata. ImageMagick supplies a bounded fallback for old single-frame files whose malformed LZW minimum size is recoverable by giflib but intentionally rejected by gifsicle.
 
 ## Project Structure
 
@@ -201,7 +224,10 @@ giflite/
 ├── tests/
 │   ├── test_lzw.c       # LZW tests
 │   ├── test_gif.c       # GIF tests
-│   └── test_runner.c    # Test framework
+│   ├── test_cli.sh      # CLI and file-safety integration tests
+│   ├── test_corpus.sh   # Optional independent full-frame corpus test
+│   └── test_runner.c    # Unit test runner
+├── .github/workflows/ci.yml
 ├── Makefile
 └── README.md
 ```

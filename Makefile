@@ -1,12 +1,30 @@
-CC = clang
-CFLAGS = -std=c17 -Wall -Wextra -Wpedantic -O2
-CFLAGS_DEBUG = -std=c17 -Wall -Wextra -Wpedantic -g -O0 -DDEBUG
-LDFLAGS = -lgif
+CC ?= cc
+CFLAGS ?= -O2
+CPPFLAGS ?=
+LDFLAGS ?=
+LDLIBS ?=
 
-# Homebrew paths for giflib
-BREW_PREFIX := $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
-CFLAGS += -I$(BREW_PREFIX)/include
-LDFLAGS += -L$(BREW_PREFIX)/lib
+STANDARD_FLAGS = -std=c17
+WARNING_FLAGS = -Wall -Wextra -Wpedantic
+STRICT_WARNING_FLAGS = -Wshadow -Wconversion -Wsign-conversion -Wformat=2 \
+	-Wundef -Wcast-qual
+DEPENDENCY_FLAGS = -MMD -MP
+ALL_CFLAGS = $(CFLAGS) $(STANDARD_FLAGS) $(WARNING_FLAGS) \
+	$(EXTRA_WARNING_FLAGS) $(SANITIZERS)
+ALL_LDFLAGS = $(LDFLAGS) $(SANITIZERS)
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L
+ifeq ($(shell uname -s),Darwin)
+CPPFLAGS += -D_DARWIN_C_SOURCE
+endif
+
+# Use system giflib by default. Homebrew installations need their keg path,
+# while Linux distributions normally expose giflib in the compiler defaults.
+GIFLIB_PREFIX ?= $(shell brew --prefix giflib 2>/dev/null)
+ifneq ($(strip $(GIFLIB_PREFIX)),)
+CPPFLAGS += -I$(GIFLIB_PREFIX)/include
+LDFLAGS += -L$(GIFLIB_PREFIX)/lib
+endif
+LDLIBS += -lgif
 
 SRC_DIR = src
 TEST_DIR = tests
@@ -15,47 +33,62 @@ BUILD_DIR = build
 SRCS = $(SRC_DIR)/main.c $(SRC_DIR)/lzw.c $(SRC_DIR)/gif_process.c $(SRC_DIR)/utils.c
 OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
-# Test sources (exclude main.c, add test files)
-TEST_SRCS = $(SRC_DIR)/lzw.c $(SRC_DIR)/gif_process.c $(SRC_DIR)/utils.c \
-            $(TEST_DIR)/test_lzw.c $(TEST_DIR)/test_gif.c $(TEST_DIR)/test_runner.c
 TEST_OBJS = $(BUILD_DIR)/lzw.o $(BUILD_DIR)/gif_process.o $(BUILD_DIR)/utils.o \
             $(BUILD_DIR)/test_lzw.o $(BUILD_DIR)/test_gif.o $(BUILD_DIR)/test_runner.o
+DEPS = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
 TARGET = giflite
 TEST_TARGET = test_giflite
 
-.PHONY: all clean test debug test-pixel
+.PHONY: all clean debug test test-unit test-cli test-pixel test-corpus sanitize analyze strict
 
-all: $(BUILD_DIR) $(TARGET)
+all: $(TARGET)
 
-debug: CFLAGS = $(CFLAGS_DEBUG)
-debug: clean all
+debug: clean
+	$(MAKE) CFLAGS="-O0 -g -DDEBUG" all
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 $(TARGET): $(OBJS)
-	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+	$(CC) $(ALL_LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(DEPENDENCY_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: $(TEST_DIR)/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -I$(SRC_DIR) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(DEPENDENCY_FLAGS) -I$(SRC_DIR) -I$(TEST_DIR) -c $< -o $@
 
 $(TEST_TARGET): $(TEST_OBJS)
-	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
+	$(CC) $(ALL_LDFLAGS) $(TEST_OBJS) -o $@ $(LDLIBS)
 
-test: $(BUILD_DIR) $(TEST_TARGET)
+test: test-unit test-cli
+
+test-unit: $(TEST_TARGET)
 	./$(TEST_TARGET)
 
-test-pixel: $(TARGET)
-	@if [ -d "test" ]; then \
-		./test_pixel_compare.sh; \
+test-cli: $(TARGET)
+	bash $(TEST_DIR)/test_cli.sh
+
+test-pixel test-corpus: $(TARGET)
+	@if [ -d ".ignore/test" ]; then \
+		bash $(TEST_DIR)/test_corpus.sh; \
 	else \
-		echo "test/ directory not found - skipping pixel test"; \
+		echo ".ignore GIF corpus not found - skipping corpus test"; \
 	fi
+
+sanitize: clean
+	$(MAKE) SANITIZERS="-fsanitize=address,undefined -fno-omit-frame-pointer" CFLAGS="-O1 -g" test
+
+strict: clean
+	$(MAKE) CFLAGS="-O2 -Werror" EXTRA_WARNING_FLAGS="$(STRICT_WARNING_FLAGS)" test
+
+analyze:
+	cppcheck --enable=warning,performance,portability --std=c11 \
+		-I$(SRC_DIR) -I$(TEST_DIR) --suppress=missingIncludeSystem \
+		--error-exitcode=1 $(SRC_DIR) $(TEST_DIR)
 
 clean:
 	rm -rf $(BUILD_DIR) $(TARGET) $(TEST_TARGET)
 
+-include $(DEPS)

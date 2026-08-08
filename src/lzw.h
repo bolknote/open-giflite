@@ -33,10 +33,8 @@ typedef struct {
 // Similarity options for GIFLITE-style optimization (methods 1-3)
 // When LZW can't find [prefix, suffix], it tries [prefix, similar[i]]
 typedef struct {
-    uint8_t *table;        // 256 * 9 bytes (NULL = disabled)
+    uint8_t *table;        // 256 * 257 bytes (NULL = disabled)
     int num_colors;        // Number of palette colors
-    LzwColor *palette;     // Palette for on-the-fly similarity check
-    int param1, param2;    // Similarity thresholds
 } LzwSimilarityTable;
 
 // LZW compression result
