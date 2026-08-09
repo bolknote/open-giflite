@@ -16,7 +16,9 @@ jobs:
       matrix:
         compiler: [gcc, clang]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install giflib
         run: sudo apt-get update && sudo apt-get install -y libgif-dev
       - name: Build and test
@@ -25,7 +27,9 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y clang cppcheck libgif-dev
       - name: Strict warnings
