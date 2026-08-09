@@ -6,6 +6,7 @@ set -o pipefail
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 giflite=${GIFLITE_BIN:-"$project_root/giflite"}
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/giflite-cli.XXXXXX") || exit 1
+stat_bin=${STAT_BIN:-stat}
 
 cleanup() {
     find "$work_dir" -depth -delete 2>/dev/null || true
@@ -19,11 +20,19 @@ fail() {
 }
 
 mtime() {
-    stat -f '%m' "$1" 2>/dev/null || stat -c '%Y' "$1"
+    if "$stat_bin" -c '%Y' "$1" >/dev/null 2>&1; then
+        "$stat_bin" -c '%Y' "$1"
+    else
+        "$stat_bin" -f '%m' "$1"
+    fi
 }
 
 mode() {
-    stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+    if "$stat_bin" -c '%a' "$1" >/dev/null 2>&1; then
+        "$stat_bin" -c '%a' "$1"
+    else
+        "$stat_bin" -f '%Lp' "$1"
+    fi
 }
 
 fixture="$work_dir/source.gif"
